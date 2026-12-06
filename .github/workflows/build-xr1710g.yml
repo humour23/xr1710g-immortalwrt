@@ -1,1 +1,195 @@
-__WF__
+name: Build ImmortalWrt for Gemtek XR1710G (Vantage + 7Dollar)
+
+# 底包：naoki66/ImmortalWrt-for-Gemtek-brightspeed (master, ImmortalWrt 25.12 线, kernel 6.18)
+# 在底包的 1710.config 之上，额外装入两个 LuCI 主题：
+#   luci-theme-vantage  (anothaDev/luci-theme-vantage)
+#   luci-theme-7dollar  (itsmaiGe/luci-theme-7dollar)
+# 两个主题以本地 package/ 形式注入，不新增 feed，避免 distfeeds 校验把它们当成
+# build-only feed 导致设备端 apk update 404。
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "naoki66 底包分支"
+        required: false
+        default: "master"
+      jobs:
+        description: "并行编译数"
+        required: false
+        default: "4"
+  push:
+    paths:
+      - ".github/workflows/build-xr1710g.yml"
+      - "README.md"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-xr1710g
+  cancel-in-progress: true
+
+env:
+  BASE_REPO: https://github.com/naoki66/ImmortalWrt-for-Gemtek-brightspeed.git
+  SRC: ${{ github.workspace }}/openwrt
+
+jobs:
+  build:
+    name: ImmortalWrt / XR1710G
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: 检出配方仓库
+        uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang gcc g++ binutils bzip2 gawk gettext \
+            git libncurses-dev libssl-dev python3 python3-setuptools rsync unzip wget \
+            xsltproc zlib1g-dev file which perl sed make swig
+
+      - name: 拉取 naoki66 底包
+        run: |
+          git clone --depth 1 --branch "${{ inputs.base_ref || 'master' }}" "$BASE_REPO" "$SRC"
+          cd "$SRC"
+          echo "底包 HEAD: $(git log -1 --format='%H %ci %s')"
+          test -f 1710.config || { echo "ERROR: 底包缺少 1710.config"; exit 1; }
+          grep -q 'gemtek_xr1710g' target/linux/airoha/image/*.mk || echo "WARN: 未见 xr1710g 镜像定义"
+
+      - name: 注入两个主题为本地包
+        run: |
+          cd "$SRC"
+          set -e
+          git clone --depth 1 https://github.com/anothaDev/luci-theme-vantage.git /tmp/vantage
+          rm -rf /tmp/vantage/.git
+          # Vantage 仓库里主题与 4 个 app 并列，这里只取主题本身
+          test -f /tmp/vantage/luci-theme-vantage/Makefile || { echo "ERROR: Vantage 主题目录结构变了"; exit 1; }
+          rm -rf package/luci-theme-vantage
+          cp -a /tmp/vantage/luci-theme-vantage package/luci-theme-vantage
+          grep -n 'PKG_VERSION\|PKG_NAME' package/luci-theme-vantage/Makefile | head -3
+
+          git clone --depth 1 https://github.com/itsmaiGe/luci-theme-7dollar.git /tmp/seven
+          rm -rf /tmp/seven/.git
+          # 7Dollar 仓库根目录就是包
+          test -f /tmp/seven/Makefile || { echo "ERROR: 7Dollar 仓库根没有 Makefile"; exit 1; }
+          rm -rf package/luci-theme-7dollar
+          mkdir -p package/luci-theme-7dollar
+          cp -a /tmp/seven/. package/luci-theme-7dollar/
+          grep -n 'PKG_VERSION\|PKG_NAME' package/luci-theme-7dollar/Makefile | head -3
+
+      - name: feeds 更新与安装
+        run: |
+          cd "$SRC"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          bash scripts/fix-stale-golang-host.sh
+
+      - name: 选择 feed provider 并打补丁
+        run: |
+          cd "$SRC"
+          FEED_PATCHES_STRICT=1 bash scripts/select-feed-providers.sh
+          FEED_PATCHES_STRICT=1 bash scripts/apply-feed-patches.sh
+
+      - name: 生成 .config（底包种子 + 两个主题）
+        run: |
+          cd "$SRC"
+          cp 1710.config .config
+          { echo ""; echo "# ---- 追加主题：Vantage / 7Dollar ----"
+            echo "CONFIG_PACKAGE_luci-theme-vantage=y"
+            echo "CONFIG_PACKAGE_luci-theme-7dollar=y"; } >> .config
+          make defconfig
+          echo "=== 关键项校核 ==="
+          fail=0
+          check() {
+            if grep -qx "$1" .config; then echo "  OK   $1"; else echo "  MISS $1"; fail=1; fi
+          }
+          check "CONFIG_TARGET_airoha_an7581_DEVICE_gemtek_xr1710g=y"
+          check "CONFIG_PACKAGE_luci-theme-vantage=y"
+          check "CONFIG_PACKAGE_luci-theme-7dollar=y"
+          check "CONFIG_PACKAGE_luci-theme-bootstrap=y"
+          echo "=== 主题包在 .config 中的全部行 ==="
+          grep -E '^CONFIG_PACKAGE_luci-theme|^# CONFIG_PACKAGE_luci-theme' .config || true
+          echo "=== 设备 profile ==="
+          grep -E '^CONFIG_TARGET_PROFILE=' .config || true
+          echo "  独立包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config || true)"
+          [ "$fail" -eq 0 ] || { echo "ERROR: 配置未生效"; exit 1; }
+
+      - name: distfeeds 校验
+        run: cd "$SRC" && bash scripts/check-distfeeds.sh
+
+      - name: 下载源码包
+        run: cd "$SRC" && make -j$(nproc) download BUILD_LOG=1 2>&1 | tail -40
+
+      - name: 编译固件
+        run: |
+          cd "$SRC"
+          set -o pipefail
+          make -j"${{ inputs.jobs || '4' }}" world BUILD_LOG=1 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: 失败时单包 verbose 重编
+        if: failure()
+        run: |
+          cd "$SRC"
+          bash scripts/summarize-build-errors.sh "$GITHUB_WORKSPACE/build.log" || true
+          failed=$(grep 'ERROR:.*failed to build' "$GITHUB_WORKSPACE/build.log" | head -1 | sed 's/.*ERROR: \(.*\) failed to build.*/\1/' || true)
+          if [ -n "$failed" ]; then
+            echo "=== 重编 $failed (V=s) ==="
+            make "$failed/compile" V=s -j1 BUILD_LOG=1 2>&1 | tee "$GITHUB_WORKSPACE/build-verbose.log" || true
+            grep -nE "error:|Error [0-9]|FAILED|Patch failed|No rule to make target" "$GITHUB_WORKSPACE/build-verbose.log" | head -40 || true
+            tail -60 "$GITHUB_WORKSPACE/build-verbose.log" || true
+          else
+            tail -120 "$GITHUB_WORKSPACE/build.log" || true
+          fi
+
+      - name: 产物清点
+        if: always()
+        run: |
+          cd "$SRC"
+          ls -lh bin/targets/airoha/an7581/ 2>/dev/null || echo "无 an7581 产物目录"
+          echo "=== manifest 里的主题包 ==="
+          grep -hE '^luci-theme' bin/targets/airoha/an7581/*manifest 2>/dev/null || echo "(无 manifest 或未含主题)"
+
+      - name: 上传固件
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xr1710g-firmware
+          path: |
+            openwrt/bin/targets/airoha/an7581/*.itb
+            openwrt/bin/targets/airoha/an7581/*.bin
+            openwrt/bin/targets/airoha/an7581/*manifest
+            openwrt/bin/targets/airoha/an7581/sha256sums
+            openwrt/bin/targets/airoha/an7581/*.buildinfo
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: 上传编译日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            build-verbose.log
+            openwrt/.config
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 发布 Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$SRC"
+          tag="xr1710g-$(date +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          cd "$GITHUB_WORKSPACE"
+          gh release create "$tag" \
+            openwrt/bin/targets/airoha/an7581/*.itb \
+            openwrt/bin/targets/airoha/an7581/*manifest \
+            openwrt/bin/targets/airoha/an7581/sha256sums \
+            --title "XR1710G ${tag#xr1710g-} · Vantage + 7Dollar" \
+            --notes "底包 naoki66/ImmortalWrt-for-Gemtek-brightspeed（ImmortalWrt 25.12 / kernel 6.18），profile gemtek_xr1710g（原厂 U-Boot + chainloader 分区）。额外主题：luci-theme-vantage $(grep PKG_VERSION openwrt/package/luci-theme-vantage/Makefile | head -1 | cut -d= -f2)、luci-theme-7dollar $(grep PKG_VERSION openwrt/package/luci-theme-7dollar/Makefile | head -1 | cut -d= -f2)。刷机前先核对 sha256。" \
+            || echo "release 发布失败（artifact 仍可下载）"
