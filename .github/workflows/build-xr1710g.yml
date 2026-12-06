@@ -87,6 +87,29 @@ jobs:
           ./scripts/feeds install -a
           bash scripts/fix-stale-golang-host.sh
 
+      - name: 处理底包自带的 argon 补丁
+        run: |
+          cd "$SRC"
+          # patches/feeds/argon/root/etc/config/argon/100-luci-theme-argon-defaults.patch
+          # 只负责把 argon 的默认外观（登录页居中、必应壁纸、模糊值）写进
+          # /etc/config/argon。上游 argon feed 的该文件已改动，补丁 apply 不再干净，
+          # 而 apply-feed-patches.sh 在 FEED_PATCHES_STRICT=1 下会直接 exit 1。
+          # 本固件的主线是 Vantage / 7Dollar 两个主题，argon 保持上游默认即可，
+          # 因此这里对 argon 补丁单独做 3-way 尝试，失败就移除，不影响其它 feed 补丁的严格校验。
+          if [ -d patches/feeds/argon ]; then
+            while IFS= read -r -d '' p; do
+              if git -C feeds/argon apply --check < "$p" 2>/dev/null; then
+                echo "argon 补丁可直接应用，保留: $p"
+              elif git -C feeds/argon apply -3 < "$p" 2>/dev/null; then
+                echo "argon 补丁已 3-way 应用，移除待应用副本: $p"
+                rm -f "$p"
+              else
+                echo "WARN: argon 补丁失配，跳过（仅影响 argon 默认外观）: $p"
+                rm -f "$p"
+              fi
+            done < <(find patches/feeds/argon -type f -name '*.patch' -print0)
+          fi
+
       - name: 选择 feed provider 并打补丁
         run: |
           cd "$SRC"
