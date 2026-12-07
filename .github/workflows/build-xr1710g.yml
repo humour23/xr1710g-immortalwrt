@@ -17,7 +17,7 @@ on:
       jobs:
         description: "并行编译数"
         required: false
-        default: "4"
+        default: "2"
   push:
     paths:
       - ".github/workflows/build-xr1710g.yml"
@@ -150,22 +150,49 @@ jobs:
         run: |
           cd "$SRC"
           set -o pipefail
-          make -j"${{ inputs.jobs || '4' }}" world BUILD_LOG=1 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          # 不使用 BUILD_LOG=1：那样 make 会把每包的详细输出写进 logs/，stdout 只剩
+          # "make[3] -C xxx compile"，失败时 build.log 里查不到真正的报错。
+          # 这里让全部输出直接进 build.log，失败后才有上下文可查。
+          make -j"${{ inputs.jobs || '2' }}" world 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      - name: 失败时单包 verbose 重编
+      - name: 失败时定位真实报错
         if: failure()
         run: |
           cd "$SRC"
           bash scripts/summarize-build-errors.sh "$GITHUB_WORKSPACE/build.log" || true
-          failed=$(grep 'ERROR:.*failed to build' "$GITHUB_WORKSPACE/build.log" | head -1 | sed 's/.*ERROR: \(.*\) failed to build.*/\1/' || true)
-          if [ -n "$failed" ]; then
-            echo "=== 重编 $failed (V=s) ==="
-            make "$failed/compile" V=s -j1 BUILD_LOG=1 2>&1 | tee "$GITHUB_WORKSPACE/build-verbose.log" || true
-            grep -nE "error:|Error [0-9]|FAILED|Patch failed|No rule to make target" "$GITHUB_WORKSPACE/build-verbose.log" | head -40 || true
-            tail -60 "$GITHUB_WORKSPACE/build-verbose.log" || true
-          else
-            tail -120 "$GITHUB_WORKSPACE/build.log" || true
-          fi
+
+          echo "=== build.log 中的错误上下文 ==="
+          grep -nE "error:|Error [0-9]|failed to build|Killed|No rule to make target|patch does not apply" \
+            "$GITHUB_WORKSPACE/build.log" | tail -40 || true
+
+          # 定位失败单元：target/linux、toolchain、或某个 package/<name>
+          failed=$(grep -oE 'ERROR: .* failed to build' "$GITHUB_WORKSPACE/build.log" | tail -1 \
+            | sed -E 's/ERROR: (.*) failed to build/\1/' || true)
+          echo "failed unit -> ${failed:-<none>}"
+
+          case "$failed" in
+            target/linux*)
+              echo "=== 单独重编 target/linux (V=s) ==="
+              make target/linux/compile V=s -j1 2>&1 | tee "$GITHUB_WORKSPACE/build-verbose.log" | tail -150
+              ;;
+            toolchain*)
+              echo "=== 单独重编 toolchain (V=s) ==="
+              make toolchain/compile V=s -j1 2>&1 | tee "$GITHUB_WORKSPACE/build-verbose.log" | tail -150
+              ;;
+            *)
+              if [ -n "$failed" ]; then
+                echo "=== 单独重编 $failed (V=s) ==="
+                make "$failed/compile" V=s -j1 2>&1 | tee "$GITHUB_WORKSPACE/build-verbose.log" | tail -150
+              else
+                echo "=== 未定位到失败单元，打印 build.log 末尾 ==="
+                tail -200 "$GITHUB_WORKSPACE/build.log" || true
+              fi
+              ;;
+          esac
+
+          echo "=== 重新扫描 build-verbose.log 关键行 ==="
+          grep -nE "error:|Error [0-9]|Killed|No rule|undefined reference|cannot find" \
+            "$GITHUB_WORKSPACE/build-verbose.log" 2>/dev/null | tail -40 || true
 
       - name: 产物清点
         if: always()
@@ -198,6 +225,7 @@ jobs:
             build.log
             build-verbose.log
             openwrt/.config
+            openwrt/logs
           if-no-files-found: warn
           retention-days: 30
 
