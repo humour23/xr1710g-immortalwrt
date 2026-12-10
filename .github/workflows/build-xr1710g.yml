@@ -87,6 +87,18 @@ jobs:
           ./scripts/feeds install -a
           bash scripts/fix-stale-golang-host.sh
 
+      - name: 注入 airoha 内核修复补丁
+        run: |
+          cd "$SRC"
+          dst=target/linux/airoha/patches-6.18
+          test -d "$dst" || { echo "ERROR: 底包没有 $dst"; exit 1; }
+          # 底包 9999-15 在 airoha_ppe_debugfs_foe_show() 里调用
+          # airoha_ppe_flow_stats_available()，但函数定义在其后，
+          # GCC 14 因此报 implicit declaration + conflicting types，
+          # 导致 target/linux 编译失败。这里补一条前置声明。
+          cp "$GITHUB_WORKSPACE/patches/9999-16-net-airoha-declare-ppe-flow-stats-helper.patch" "$dst/"
+          ls -1 "$dst" | tail -4
+
       - name: 处理底包自带的 argon 补丁
         run: |
           cd "$SRC"
@@ -189,6 +201,10 @@ jobs:
               fi
               ;;
           esac
+
+          echo "=== openwrt/logs 中的错误行（buildroot 把每包输出写进这里） ==="
+          grep -rnE "error:|Error [0-9]|undefined reference|cannot find|Killed" "$SRC/logs" \
+            --include='*.txt' 2>/dev/null | tail -40 || true
 
           echo "=== 重新扫描 build-verbose.log 关键行 ==="
           grep -nE "error:|Error [0-9]|Killed|No rule|undefined reference|cannot find" \
