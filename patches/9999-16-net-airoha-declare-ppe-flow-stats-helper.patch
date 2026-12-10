@@ -1,0 +1,22 @@
+From: humour23 <noreply@example.com>
+Subject: [PATCH] net: airoha: declare airoha_ppe_flow_stats_available before use
+
+9999-15 uses airoha_ppe_flow_stats_available() in
+airoha_ppe_debugfs_foe_show() but defines it further down the file. GCC 14
+treats the implicit declaration as an error and fails the build with
+"implicit declaration of function" plus a follow-up "conflicting types".
+Add a forward declaration right after the includes.
+
+Signed-off-by: humour23 <noreply@example.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -7,6 +7,8 @@
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
++static bool airoha_ppe_flow_stats_available(struct airoha_ppe *ppe);
++
+ static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
+ 					   void *src_addr, void *dest_addr,
+ 					   u16 *src_port, u16 *dest_port,
