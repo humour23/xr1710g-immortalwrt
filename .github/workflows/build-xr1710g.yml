@@ -75,6 +75,10 @@ jobs:
           rm -rf /tmp/seven/.git
           # 7Dollar 仓库根目录就是包
           test -f /tmp/seven/Makefile || { echo "ERROR: 7Dollar 仓库根没有 Makefile"; exit 1; }
+          # 上游把共享 model() 放在本地 ucode 模块 ucode/7dollar.uc，模板以
+          # `import ... from 'luci.7dollar'` 引用；打包期 host ucode 解析不到该文件模块。
+          # 内联该辅助函数到两个模板并删除 .uc 模块，模板自包含。
+          python3 "$GITHUB_WORKSPACE/patches/fix-7dollar.py" /tmp/seven
           rm -rf package/luci-theme-7dollar
           mkdir -p package/luci-theme-7dollar
           cp -a /tmp/seven/. package/luci-theme-7dollar/
